@@ -209,6 +209,25 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     async def list_reports(request: Request):
         return {"reports": mgr(request).list_reports()}
 
+    @app.get("/report-writes")
+    async def list_report_writes(request: Request):
+        """Status of every takeover report write, including failures."""
+        return {"report_writes": mgr(request).list_report_writes()}
+
+    @app.get("/report-writes/{report_id}")
+    async def get_report_write(report_id: str, request: Request):
+        manager = mgr(request)
+        try:
+            write = manager.get_report_write(report_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if write is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"report write {report_id} not found in this process",
+            )
+        return write.public()
+
     @app.get("/reports/{report_id}")
     async def get_report(report_id: str, request: Request):
         manager = mgr(request)

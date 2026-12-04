@@ -4,8 +4,10 @@ FastAPI 服务管理一个长驻 Python 子进程来核对制品 SHA-256。演�
 
 1. **卡住**：校验卡在命名管道 `open()`（或子进程对取栈信号无响应）。
 2. **接管**：停派新任务 → 限时抓取旧进程真实线程堆栈 → 拿全/到时后才停旧进程
-   → 确认旧进程已退出且替身就绪 → 恢复派单。
-3. **报告**：附线程堆栈或取栈失败原因，并注明从发起接管到恢复接单的耗时。
+   → 确认旧进程已退出且替身就绪 → 立即恢复派单。
+3. **报告**：接管响应只负责返回接单结果和报告编号；JSON、Markdown（及取栈
+   成功时的独立栈文件）在**后台任务**里原子发布，写得慢或写失败都不拖住
+   派单，也不会让 `/takeover` 返回 500。失败原因可按报告编号查询。
 
 ## 结构
 
@@ -53,7 +55,8 @@ python3 -m pytest -q
 | 4 | 拿全或到时后，才 `SIGTERM` → `SIGKILL` 停旧进程 | 超时原因写入报告 |
 | 5 | 到点后写入的暂存文件被移到隔离目录 | **迟到内容绝不写入报告**（`late_dump_detected` / `late_dump_bytes` 仅作为元数据） |
 | 6 | 校验 `old_process_exited` 且 `standby_ready` 才恢复 | 任一不满足则 `mode=failed`，不恢复派单，报告列 `failure_reasons` |
-| 7 | 写 JSON + Markdown 报告 | `duration.from_takeover_to_resume_ms` 为从接管发起到恢复接单的耗时 |
+| 7 | 恢复派单后立即返回接单结果与 `report_id`，报告交给后台任务写盘 | 报告 IO 不在接管关键路径：慢/失败都不阻塞派单，也不产生 500 |
+| 8 | JSON + Markdown（+ 取栈成功时的 `stack-<id>.txt`）先写临时文件再整体改名发布 | 三份齐备后才进 `/reports` 列表与详情；写入中/失败仅能在 `/report-writes/{id}` 查到 |
 
 堆栈来自 `faulthandler.dump_traceback(all_threads=True)`，在子进程的
 `SIGUSR1` 处理器里 dump 到暂存文件并 `fsync`。父进程只认带结束标记的完整
@@ -69,9 +72,10 @@ python3 -m pytest -q
 | GET | `/tasks/{id}` | 任务状态与结果 |
 | POST | `/artifacts/{name}/rehash` | API 侧独立重算（旁证） |
 | POST | `/admin/stall` | 触发卡住：`fifo` / `deaf` / `slow_stack` |
-| POST | `/takeover` | 接管：`capture_timeout_s`、`terminate_grace_s`、`note` |
+| POST | `/takeover` | 接管：返回接单结果（`dispatch_outcome`/`accepting_tasks`）与 `report_id`；报告后台写入 |
 | POST | `/admin/standby` | 手动预启动替身 |
-| GET | `/reports/{id}`、`/reports/{id}/markdown` | 接管报告 |
+| GET | `/reports/{id}`、`/reports/{id}/markdown` | 已发布的接管报告（写入中/失败的报告不在此出现，返回 404） |
+| GET | `/report-writes`、`/report-writes/{id}` | 各报告写入状态：`writing` / `ready` / `failed` 及失败原因、已生成文件 |
 
 详细请求与实测输出见 `docs/api-examples.md`。
 
@@ -92,3 +96,9 @@ python3 -m pytest -q
 - 若子进程完全屏蔽所有信号且不读 stdin，取栈只能以超时收场——这正是 deaf
   场景演示的失败路径（报告会如实记录，不会伪造堆栈）。
 - 容器本身未做 CPU/内存限额；`slow_stack` 的 busy 线程仅用于让堆栈有内容可读。
+- 报告目录不可写（权限/磁盘满）时，接管与派单不受影响：该报告在
+  `/report-writes/{id}` 中为 `failed` 并带 `error` 原因，不进 `/reports`，
+  也不留临时/半截文件；目录恢复后，**之后**的接管报告可正常写入（失败的
+  那份不会自动补写，需重新接管生成新报告）。
+- 报告写入为进程内后台任务：服务进程重启会丢失“写入中”的内存状态，重启后
+  以磁盘上已原子发布的 JSON 为准，未发布完的临时文件不会被当成报告读取。

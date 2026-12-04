@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import stat
 import sys
 import time
 from pathlib import Path
@@ -17,6 +19,39 @@ from app.main import create_app
 from app.settings import Settings
 
 WORKER_PATH = Path(__file__).resolve().parents[1] / "worker" / "verifier_worker.py"
+
+
+async def wait_report_write(http, report_id, timeout_s=10.0):
+    """Poll the report-write status until the background write settles."""
+    deadline = time.monotonic() + timeout_s
+    last = None
+    while time.monotonic() < deadline:
+        resp = await http.get(f"/report-writes/{report_id}")
+        assert resp.status_code == 200, resp.text
+        last = resp.json()
+        if last["status"] in ("ready", "failed"):
+            return last
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"report {report_id} write did not settle: {last}")
+
+
+async def wait_published_report(http, report_id, timeout_s=10.0):
+    write = await wait_report_write(http, report_id, timeout_s)
+    assert write["status"] == "ready", write
+    detail = await http.get(f"/reports/{report_id}")
+    assert detail.status_code == 200, detail.text
+    return detail.json()
+
+
+async def wait_task_done(http, task_id, timeout_s=10.0):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        task = (await http.get(f"/tasks/{task_id}")).json()
+        if task["status"] not in ("queued", "running"):
+            return task
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"task {task_id} never finished")
+
 
 
 def make_settings(tmp_path: Path, **overrides) -> Settings:
@@ -123,7 +158,7 @@ async def test_deaf_worker_capture_times_out_and_quarantines_late_dump(client):
     assert taken["capture"]["late_dump_detected"] is True
     assert taken["capture"]["late_dump_bytes"] > 0
     # The late dump must not be embedded anywhere in the persisted report.
-    persisted = (await client.get(f"/reports/{taken['report_id']}")).json()
+    persisted = await wait_published_report(client, taken["report_id"])
     assert "STACK BEGIN" not in json.dumps(persisted)
     markdown = (await client.get(f"/reports/{taken['report_id']}/markdown")).json()
     assert "STACK BEGIN" not in markdown["markdown"]
@@ -202,3 +237,169 @@ async def test_resume_is_blocked_when_standby_is_not_ready(client, monkeypatch):
     assert denied.status_code == 409
     status = (await client.get("/status")).json()
     assert status["mode"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_fifo_takeover_publishes_all_report_files(client, tmp_path):
+    """JSON + Markdown + standalone stack file appear together, ready only."""
+    await client.post("/admin/stall", json={"mode": "fifo"})
+    taken = (await client.post("/takeover", json={"capture_timeout_s": 5})).json()
+    report_id = taken["report_id"]
+
+    # The takeover response answers before the background write settles and
+    # already carries the report id plus the write status.
+    assert taken["accepting_tasks"] is True
+    assert taken["dispatch_outcome"] == "resumed"
+    assert taken["report_write"]["report_id"] == report_id
+    assert taken["report_write"]["status"] in ("writing", "ready")
+
+    # While writing, the report must not be visible through list/detail.
+    await wait_report_write(client, report_id)
+    listing = (await client.get("/reports")).json()["reports"]
+    assert any(item["report_id"] == report_id for item in listing)
+
+    persisted = (await client.get(f"/reports/{report_id}")).json()
+    assert persisted["capture"]["status"] == "complete"
+    stack_name = persisted["stack_report_file"]
+    assert stack_name == f"stack-{report_id}.txt"
+    markdown = (await client.get(f"/reports/{report_id}/markdown")).json()["markdown"]
+    assert "STACK BEGIN" in markdown
+
+    report_dir = tmp_path / "reports"
+    for name in (f"{report_id}.json", f"{report_id}.md", stack_name):
+        path = report_dir / name
+        assert path.is_file(), name
+        assert path.stat().st_size > 0
+    stack_text = (report_dir / stack_name).read_text(encoding="utf-8")
+    assert "STACK BEGIN" in stack_text and "STACK END" in stack_text
+    # No temporary files are left behind after publication.
+    assert not list(report_dir.glob("*.tmp"))
+    assert not list(report_dir.glob(".*.tmp"))
+
+
+@pytest.mark.asyncio
+async def test_unwritable_report_dir_does_not_block_dispatch_or_takeover(
+    client, tmp_path
+):
+    """A failing report write is reported by id, while the standby keeps serving."""
+    report_dir = tmp_path / "reports"
+    # First establish a readable baseline report.
+    await client.post("/admin/stall", json={"mode": "fifo"})
+    first = (await client.post("/takeover", json={"capture_timeout_s": 2})).json()
+    first_id = first["report_id"]
+    first_write = await wait_report_write(client, first_id)
+    assert first_write["status"] == "ready"
+
+    # Make the report directory unwritable for the (non-root) test user.
+    os.chmod(report_dir, stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        await client.post("/admin/stall", json={"mode": "fifo"})
+        taken = await client.post("/takeover", json={"capture_timeout_s": 2})
+        # No 500: the takeover itself succeeded even though persistence cannot.
+        assert taken.status_code == 200, taken.text
+        body = taken.json()
+        assert body["outcome"] == "resumed"
+        assert body["accepting_tasks"] is True
+        second_id = body["report_id"]
+        assert second_id != first_id
+
+        write = await wait_report_write(client, second_id)
+        assert write["status"] == "failed"
+        assert write["error"] and "Permission" in write["error"]
+
+        # The failed report is invisible to the list/detail endpoints ...
+        assert (await client.get(f"/reports/{second_id}")).status_code == 404
+        listing = (await client.get("/reports")).json()["reports"]
+        assert all(item["report_id"] != second_id for item in listing)
+        # ... but its write status (and failure reason) is queryable by id.
+        writes = (await client.get("/report-writes")).json()["report_writes"]
+        by_id = {item["report_id"]: item for item in writes}
+        assert by_id[second_id]["status"] == "failed"
+        assert by_id[first_id]["status"] == "ready"
+
+        # Old, previously published reports stay readable.
+        old = await client.get(f"/reports/{first_id}")
+        assert old.status_code == 200
+        assert old.json()["report_id"] == first_id
+
+        # Dispatch was never held hostage: the standby accepts new work.
+        task = (await client.post("/tasks", json={"artifact": "ping.txt"})).json()
+        done = await wait_task_done(client, task["task_id"])
+        assert done["status"] == "succeeded"
+        assert done["worker_pid"] == body["standby_worker"]["pid"]
+
+        status = (await client.get("/status")).json()
+        assert status["mode"] == "running"
+        assert status["report_writes"]["failed"] >= 1
+    finally:
+        os.chmod(report_dir, stat.S_IRWXU)
+
+
+@pytest.mark.asyncio
+async def test_slow_report_write_keeps_dispatch_open_and_allows_next_takeover(
+    client, monkeypatch
+):
+    """A still-writing previous report neither blocks dispatch nor takeover."""
+    import threading
+
+    from app import manager as manager_module
+
+    release = threading.Event()
+    original = manager_module.Manager._write_report_files
+
+    def slow_write(self, report):
+        # Runs inside the to_thread worker: block until the test releases.
+        release.wait(timeout=15)
+        return original(self, report)
+
+    monkeypatch.setattr(manager_module.Manager, "_write_report_files", slow_write)
+
+    await client.post("/admin/stall", json={"mode": "fifo"})
+    first = (await client.post("/takeover", json={"capture_timeout_s": 2})).json()
+    first_id = first["report_id"]
+    # Give the background task a moment to enter the blocked writer.
+    await asyncio.sleep(0.3)
+    pending = (await client.get(f"/report-writes/{first_id}")).json()
+    assert pending["status"] == "writing"
+
+    # While the first report is still writing, dispatch already works ...
+    task = (await client.post("/tasks", json={"artifact": "ping.txt"})).json()
+    done = await wait_task_done(client, task["task_id"])
+    assert done["status"] == "succeeded"
+
+    # ... and a second takeover runs end-to-end without waiting on the writer.
+    await client.post("/admin/stall", json={"mode": "fifo"})
+    second = await client.post("/takeover", json={"capture_timeout_s": 2})
+    assert second.status_code == 200, second.text
+    second_body = second.json()
+    assert second_body["outcome"] == "resumed"
+    second_id = second_body["report_id"]
+    assert second_id != first_id
+
+    # The first write is still pending; the second is queued behind it.
+    assert (await client.get(f"/report-writes/{first_id}")).json()["status"] == "writing"
+
+    # Release the blocker; both writes must then settle successfully.
+    release.set()
+    first_write = await wait_report_write(client, first_id)
+    second_write = await wait_report_write(client, second_id)
+    assert first_write["status"] == "ready"
+    assert second_write["status"] == "ready"
+
+    first_report = (await client.get(f"/reports/{first_id}")).json()
+    second_report = (await client.get(f"/reports/{second_id}")).json()
+    assert first_report["worker_generation"] + 1 == second_report["worker_generation"]
+
+
+@pytest.mark.asyncio
+async def test_takeover_response_carries_report_id_and_acceptance(client):
+    await client.post("/admin/stall", json={"mode": "deaf"})
+    taken = (await client.post("/takeover", json={"capture_timeout_s": 1})).json()
+    assert taken["outcome"] == "resumed"
+    assert taken["accepting_tasks"] is True
+    assert taken["dispatch_outcome"] == "resumed"
+    assert isinstance(taken["report_id"], str) and taken["report_id"]
+    assert taken["report_write"]["report_id"] == taken["report_id"]
+    write = await wait_report_write(client, taken["report_id"])
+    assert write["status"] == "ready"
+

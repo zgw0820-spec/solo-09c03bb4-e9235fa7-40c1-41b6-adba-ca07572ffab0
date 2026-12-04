@@ -42,6 +42,40 @@ class TakeoverHalt(RuntimeError):
     """Dispatch was halted because a takeover started."""
 
 
+REPORT_WRITE_WRITING = "writing"
+REPORT_WRITE_READY = "ready"
+REPORT_WRITE_FAILED = "failed"
+
+
+@dataclass
+class ReportWrite:
+    """Lifecycle of one takeover report's background persistence.
+
+    The takeover itself never waits on report IO.  This record lets API clients
+    track a report by its id while it is still being written, and inspect the
+    failure reason when the report directory is not writable.
+    """
+
+    report_id: str
+    started_at: str = field(default_factory=utc_now)
+    status: str = REPORT_WRITE_WRITING
+    finished_at: Optional[str] = None
+    elapsed_ms: Optional[int] = None
+    error: Optional[str] = None
+    files: list[dict] = field(default_factory=list)
+
+    def public(self) -> dict:
+        return {
+            "report_id": self.report_id,
+            "status": self.status,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "elapsed_ms": self.elapsed_ms,
+            "error": self.error,
+            "files": list(self.files),
+        }
+
+
 @dataclass
 class Task:
     id: str
@@ -314,6 +348,10 @@ class Manager:
         self._takeover_rejected = 0
         self._task_seq = 0
         self._last_report: Optional[dict] = None
+        # report_id -> ReportWrite.  Report persistence runs in background
+        # tasks so it can never delay or break takeover/dispatch.
+        self.report_writes: dict[str, ReportWrite] = {}
+        self._report_tasks: set[asyncio.Task] = set()
         self.started_at = utc_now()
         self.counters = {
             "tasks_accepted": 0,
@@ -337,6 +375,12 @@ class Manager:
         if self._dispatcher_task is not None:
             self._dispatcher_task.cancel()
             await asyncio.gather(self._dispatcher_task, return_exceptions=True)
+        # Let in-flight report writes settle briefly; a blocked or unwritable
+        # report directory must not hang process shutdown.
+        if self._report_tasks:
+            await asyncio.wait(
+                set(self._report_tasks), timeout=10.0, return_when=asyncio.ALL_COMPLETED
+            )
         for worker in (self.current, self.standby):
             if worker is not None:
                 await worker.stop(grace_s=1.0, kill_wait_s=2.0)
@@ -604,9 +648,11 @@ class Manager:
         if text is not None:
             result["status"] = "complete"
             result["stack_text"] = text
-            target = self.settings.report_dir / f"stack-{report_id}.txt"
-            target.write_text(text, encoding="utf-8")
-            result["stack_report_file"] = str(target.relative_to(self.settings.report_dir))
+            # The standalone stack file is published together with the JSON and
+            # Markdown report by _write_report_files(), only after dispatch has
+            # resumed.  Writing here would couple an unwritable report dir to
+            # the takeover critical path.
+            result["stack_report_file"] = f"stack-{report_id}.txt"
         else:
             result["status"] = "timed_out"
             result["reason"] = (
@@ -702,7 +748,6 @@ class Manager:
         halted_inflight = self._inflight
         self._halt_event.set()
         self._takeover_rejected = 0
-        self._takeover_in_progress = True
 
         phase: dict[str, int] = {"dispatch_stopped_ms": 0}
         aborted_task = None
@@ -781,7 +826,6 @@ class Manager:
             self.mode = MODE_FAILED
             if standby is not None and not standby.alive:
                 await standby.stop(grace_s=1.0, kill_wait_s=2.0)
-        self._takeover_in_progress = False
 
         total_ms = round((time.monotonic() - t0) * 1000)
         report: dict[str, Any] = {
@@ -853,25 +897,118 @@ class Manager:
                 )
                 if not ok
             ]
-        self._persist_report(report)
+        report_id = report["report_id"]
+        report["report_file"] = f"{report_id}.json"
+        report["report_markdown_file"] = f"{report_id}.md"
+        report["stack_report_file"] = report["capture"].get("stack_report_file")
+
+        # Dispatch has already been resumed (or the manager has failed).  All
+        # disk IO now happens in a detached task: a slow or unwritable report
+        # directory can neither delay the takeover response nor stop dispatch,
+        # and the next takeover does not wait for this report to finish.
+        write = ReportWrite(report_id=report_id)
+        self.report_writes[report_id] = write
+        task = asyncio.create_task(self._persist_report_async(report, write))
+        self._report_tasks.add(task)
+        task.add_done_callback(self._report_tasks.discard)
+
         self._last_report = report
         self.counters["takeovers"] += 1
-        return report
+        response = dict(report)
+        response["dispatch_outcome"] = outcome
+        response["accepting_tasks"] = self.mode == MODE_RUNNING
+        response["report_write"] = write.public()
+        return response
 
     # -- report persistence -------------------------------------------------
-    def _persist_report(self, report: dict) -> None:
-        json_path = self.settings.report_dir / f"{report['report_id']}.json"
-        md_path = self.settings.report_dir / f"{report['report_id']}.md"
-        report["report_file"] = json_path.name
-        report["report_markdown_file"] = md_path.name
-        report["stack_report_file"] = report["capture"].get("stack_report_file")
-        payload = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
-        tmp = json_path.with_suffix(".json.tmp")
-        tmp.write_text(payload, encoding="utf-8")
-        os.replace(tmp, json_path)
-        md_tmp = md_path.with_suffix(".md.tmp")
-        md_tmp.write_text(self._render_markdown(report), encoding="utf-8")
-        os.replace(md_tmp, md_path)
+    async def _persist_report_async(self, report: dict, write: ReportWrite) -> None:
+        started = time.monotonic()
+        try:
+            files = await asyncio.to_thread(self._write_report_files, report)
+        except OSError as exc:
+            write.status = REPORT_WRITE_FAILED
+            write.error = f"{type(exc).__name__}: {exc}"
+            write.finished_at = utc_now()
+            write.elapsed_ms = round((time.monotonic() - started) * 1000)
+            return
+        except Exception as exc:  # noqa: BLE001 - surfaced via report status, never raised
+            write.status = REPORT_WRITE_FAILED
+            write.error = f"{type(exc).__name__}: {exc}"
+            write.finished_at = utc_now()
+            write.elapsed_ms = round((time.monotonic() - started) * 1000)
+            return
+        write.files = files
+        write.status = REPORT_WRITE_READY
+        write.finished_at = utc_now()
+        write.elapsed_ms = round((time.monotonic() - started) * 1000)
+
+    def _write_report_files(self, report: dict) -> list[dict]:
+        """Atomically publish every file belonging to one report.
+
+        All files are fully written to temporary names first and only then
+        renamed into place.  If anything fails, the temporary (and any
+        partially published) files are removed, so the report is either
+        complete and readable through the list/detail endpoints or invisible.
+        """
+        report_dir = self.settings.report_dir
+        report_dir.mkdir(parents=True, exist_ok=True)
+        report_id = report["report_id"]
+        plan: list[tuple[str, str]] = [
+            (f"{report_id}.json", json.dumps(report, indent=2, ensure_ascii=False) + "\n"),
+            (f"{report_id}.md", self._render_markdown(report)),
+        ]
+        if report.get("stack_report_file"):
+            stack_text = report["capture"].get("stack_text")
+            if stack_text:
+                plan.append((report["stack_report_file"], stack_text))
+
+        tmp_paths: list[Path] = []
+        final_paths: list[Path] = []
+        try:
+            for final_name, content in plan:
+                final_path = report_dir / final_name
+                tmp_path = report_dir / f".{final_name}.{uuid.uuid4().hex[:8]}.tmp"
+                tmp_path.write_text(content, encoding="utf-8")
+                tmp_paths.append(tmp_path)
+                final_paths.append(final_path)
+            # Everything is on disk; publication is a sequence of renames.
+            for tmp_path, final_path in zip(tmp_paths, final_paths):
+                os.replace(tmp_path, final_path)
+            tmp_paths = []
+        except OSError:
+            for path in (*tmp_paths, *final_paths):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            raise
+        return [
+            {"file": final_path.name, "bytes": final_path.stat().st_size}
+            for final_path in final_paths
+        ]
+
+    def _is_report_published(self, report_id: str) -> bool:
+        write = self.report_writes.get(report_id)
+        if write is not None:
+            return write.status == REPORT_WRITE_READY
+        # Reports from a previous process have no in-memory record: trust the
+        # JSON file, which only ever appears under its final name atomically.
+        return (self.settings.report_dir / f"{report_id}.json").is_file()
+
+    def get_report_write(self, report_id: str) -> Optional[ReportWrite]:
+        if not re.fullmatch(r"[0-9A-Za-z_.-]+", report_id):
+            raise KeyError("invalid report id")
+        return self.report_writes.get(report_id)
+
+    def list_report_writes(self) -> list[dict]:
+        return [
+            write.public()
+            for write in sorted(
+                self.report_writes.values(),
+                key=lambda item: item.started_at,
+                reverse=True,
+            )
+        ]
 
     @staticmethod
     def _render_markdown(report: dict) -> str:
@@ -954,6 +1091,17 @@ class Manager:
                 else None
             ),
             "counters": dict(self.counters),
+            "report_writes": {
+                "writing": sum(
+                    1 for w in self.report_writes.values() if w.status == REPORT_WRITE_WRITING
+                ),
+                "ready": sum(
+                    1 for w in self.report_writes.values() if w.status == REPORT_WRITE_READY
+                ),
+                "failed": sum(
+                    1 for w in self.report_writes.values() if w.status == REPORT_WRITE_FAILED
+                ),
+            },
             "last_report": (
                 {
                     "report_id": self._last_report["report_id"],
@@ -977,9 +1125,14 @@ class Manager:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
+            report_id = data.get("report_id")
+            # A still-writing or failed report must not appear here: only
+            # fully published reports are listed.
+            if report_id and not self._is_report_published(report_id):
+                continue
             reports.append(
                 {
-                    "report_id": data.get("report_id"),
+                    "report_id": report_id,
                     "generated_at": data.get("generated_at"),
                     "outcome": data.get("outcome"),
                     "capture_status": data.get("capture", {}).get("status"),
@@ -994,6 +1147,8 @@ class Manager:
     def get_report(self, report_id: str) -> dict:
         if not re.fullmatch(r"[0-9A-Za-z_.-]+", report_id):
             raise KeyError("invalid report id")
+        if not self._is_report_published(report_id):
+            raise KeyError(f"report {report_id} not found")
         path = self.settings.report_dir / f"{report_id}.json"
         if not path.is_file():
             raise KeyError(f"report {report_id} not found")

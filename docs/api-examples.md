@@ -3,8 +3,8 @@
 以下请求全部面向 `http://localhost:8000`。每一步都给出可直接粘贴的
 `curl` 命令；输出为实测节选（耗时、生成的任务/报告 ID 随运行而变）。
 文中 `<pid>` 代表实际打印的进程号，`<task_id>` / `<report_id>` 同理。
-本次实测在没有 Docker 引擎的环境里直接运行同一份代码（`uvicorn`），
-容器编排文件见 `docker-compose.yml`。
+服务用 `docker compose up --build -d` 启动（见文末第 8 节的两种验收脚本，
+含报告目录不可写时的替身接单验证）。
 
 ---
 
@@ -12,9 +12,10 @@
 
 ```bash
 docker compose up --build -d
-curl -s localhost:8000/status | jq -c '{mode, worker_pid: .worker.pid}'
-# {"mode":"running","worker_pid":<pid>}
+curl -s localhost:8000/status | jq -c '{mode, worker_pid: .worker.pid, report_writes}'
+# {"mode":"running","worker_pid":<pid>,"report_writes":{"writing":0,"ready":0,"failed":0}}
 ```
+
 
 ## 1. 正常校验（真实 SHA-256）
 
@@ -78,6 +79,9 @@ curl -s -X POST localhost:8000/admin/stall \
 
 ## 3. 发起接管
 
+接管在“旧进程已退出且替身就绪”后立即恢复派单并返回，**不等待报告落盘**。
+响应同时给出接单结果与报告编号，报告在后台异步写入：
+
 ```bash
 curl -s -X POST localhost:8000/takeover \
   -H 'content-type: application/json' \
@@ -88,18 +92,39 @@ curl -s -X POST localhost:8000/takeover \
 
 ```json
 {
+  "report_id": "20261204T065333170860-1c12e5",
   "outcome": "resumed",
+  "dispatch_outcome": "resumed",
+  "accepting_tasks": true,
   "capture": {"status": "complete", "waited_ms": 50, "signal": "SIGUSR1", ...},
   "duration": {"from_takeover_to_resume_ms": 56, "from_takeover_to_resume_s": 0.06, ...},
   "old_worker": {"pid": <old_pid>},
   "standby_worker": {"pid": <new_pid>, "ready_confirmed": true},
   "checks": {"old_process_exited": true, "standby_ready": true, "resume_allowed": true},
   "dispatch": {"rejected_task_requests": 0,
-               "aborted_inflight": {"task_id": "task-...", "worker_pid": <old_pid>}}
+               "aborted_inflight": {"task_id": "task-...", "worker_pid": <old_pid>}},
+  "report_write": {"report_id": "...", "status": "writing", "error": null, "files": []}
 }
 ```
 
-栈内容摘录（`capture.stack_text`，同时写入 `data/reports/stack-<report_id>.txt`）：
+`accepting_tasks` / `dispatch_outcome` 即接单结果；`report_id` 用于查询该份
+报告。报告写入是后台任务，写完（或失败）后可按编号查询状态：
+
+```bash
+# 单份报告的写入状态（writing / ready / failed + 失败原因 + 已生成文件）
+curl -s localhost:8000/report-writes/<report_id> | jq .
+# 全部报告写入状态
+curl -s localhost:8000/report-writes | jq .
+```
+
+只有 JSON、Markdown（以及取栈成功时的独立栈文件）**全部原子发布完成**后，
+该报告才能从 `GET /reports` 列表和 `GET /reports/{id}` 详情查到；写入中的
+报告在这两个接口不可见，但始终能在 `/report-writes/{id}` 查到状态。写入
+失败时 `status=failed` 且 `error` 给出原因（如 `PermissionError`），不会
+产生半截文件，也不会把接管接口变成 500。
+
+栈内容摘录（`capture.stack_text`，写入完成后同时在
+`data/reports/stack-<report_id>.txt` 可读）：
 
 ```text
 Current thread 0x... (most recent call first):
@@ -171,3 +196,109 @@ Not available: ...
 ```bash
 docker compose down -v
 ```
+
+---
+
+## 8. 验收脚本（Docker Compose）
+
+以下两段可直接粘贴。容器内服务以非 root 用户（uid 65534）运行，报告目录
+`/app/data/reports` 属于该用户，因此把权限改成 `0500` 即可稳定制造“报告
+无法写入”，再改回 `0700` 恢复。
+
+### 8a. 正常接管：返回接单结果与报告编号，三份文件齐备，替身接单
+
+```bash
+docker compose up --build -d
+sleep 8
+B=http://localhost:8000
+
+# 1) 制造卡住
+curl -s -X POST $B/admin/stall -H 'content-type: application/json' \
+  -d '{"mode":"fifo"}' | jq -c '{worker_pid, dispatched}'
+
+# 2) 接管：响应即含接单结果和报告编号
+TAKEN=$(curl -s -X POST $B/takeover -H 'content-type: application/json' \
+  -d '{"capture_timeout_s":5}')
+echo "$TAKEN" | jq -c '{report_id, dispatch_outcome, accepting_tasks,
+  old: .old_worker.pid, standby: .standby_worker.pid, checks}'
+RID=$(echo "$TAKEN" | jq -r .report_id)
+
+# 3) 轮询报告写入状态，直到 ready
+for i in $(seq 1 50); do
+  W=$(curl -s $B/report-writes/$RID)
+  [ "$(echo "$W" | jq -r .status)" != writing ] && break
+  sleep 0.2
+done
+echo "$W" | jq .
+
+# 4) 列表/详情可查；JSON、Markdown、独立栈文件齐备
+curl -s $B/reports | jq -c ".reports[] | select(.report_id==\"$RID\")"
+curl -s -o /dev/null -w "detail json -> %{http_code}\n" $B/reports/$RID
+curl -s -o /dev/null -w "markdown    -> %{http_code}\n" $B/reports/$RID/markdown
+docker compose exec -T supervisor sh -c 'ls -l /app/data/reports | grep '"$RID"
+
+# 5) 替身接单：任务由 standby_worker.pid 完成
+NEWPID=$(echo "$TAKEN" | jq -r .standby_worker.pid)
+T=$(curl -s -X POST $B/tasks -H 'content-type: application/json' \
+  -d '{"artifact":"ping.txt"}' | jq -r .task_id)
+for i in $(seq 1 50); do
+  S=$(curl -s $B/tasks/$T | jq -r .status)
+  { [ "$S" != queued ] && [ "$S" != running ]; } && break
+  sleep 0.1
+done
+curl -s $B/tasks/$T | jq -c '{status, worker_pid, expected_pid: '"$NEWPID"'}'
+```
+
+### 8b. 报告目录不可写：接管仍 200、替身照常接单、失败原因可按编号查询
+
+```bash
+B=http://localhost:8000
+
+# 0) 先留一份可读的旧报告
+curl -s -X POST $B/admin/stall -H 'content-type: application/json' \
+  -d '{"mode":"fifo"}' >/dev/null
+OLD=$(curl -s -X POST $B/takeover -H 'content-type: application/json' \
+  -d '{"capture_timeout_s":2}' | jq -r .report_id)
+for i in $(seq 1 50); do
+  [ "$(curl -s $B/report-writes/$OLD | jq -r .status)" = ready ] && break
+  sleep 0.2
+done
+
+# 1) 让报告目录不可写
+docker compose exec -T supervisor sh -c 'chmod 0500 /app/data/reports'
+
+# 2) 再次接管：不再返回 500，接单结果仍是 resumed / accepting_tasks=true
+curl -s -X POST $B/admin/stall -H 'content-type: application/json' \
+  -d '{"mode":"fifo"}' >/dev/null
+RESP=$(curl -s -w '\n%{http_code}' -X POST $B/takeover \
+  -H 'content-type: application/json' -d '{"capture_timeout_s":2}')
+echo "http status: $(echo "$RESP" | tail -1)"
+BODY=$(echo "$RESP" | sed '$d')
+echo "$BODY" | jq -c '{report_id, dispatch_outcome, accepting_tasks,
+  standby: .standby_worker.pid, checks}'
+RID=$(echo "$BODY" | jq -r .report_id)
+sleep 0.5
+
+# 3) 按编号查到 failed 和具体写入原因
+curl -s $B/report-writes/$RID | jq -c '{status, error}'
+
+# 4) 失败报告不进列表/详情；旧报告照常可读
+curl -s -o /dev/null -w "new detail -> %{http_code} (expect 404)\n" $B/reports/$RID
+curl -s -o /dev/null -w "old detail -> %{http_code} (expect 200)\n" $B/reports/$OLD
+
+# 5) 派单没有被拖住：替身正常接单
+NEWPID=$(echo "$BODY" | jq -r .standby_worker.pid)
+T=$(curl -s -X POST $B/tasks -H 'content-type: application/json' \
+  -d '{"artifact":"ping.txt"}' | jq -r .task_id)
+for i in $(seq 1 50); do
+  S=$(curl -s $B/tasks/$T | jq -r .status)
+  { [ "$S" != queued ] && [ "$S" != running ]; } && break
+  sleep 0.1
+done
+curl -s $B/tasks/$T | jq -c '{status, worker_pid, expected_pid: '"$NEWPID"'}'
+curl -s $B/status | jq -c '{mode, report_writes}'
+
+# 6) 恢复权限（不影响已记录的失败状态）
+docker compose exec -T supervisor sh -c 'chmod 0700 /app/data/reports'
+```
+
