@@ -1,0 +1,23 @@
+services:
+  supervisor:
+    build: .
+    image: artifact-verifier-supervisor:local
+    ports:
+      - "8000:8000"
+    environment:
+      READY_TIMEOUT_S: "10"
+      PREINIT_TIMEOUT_S: "10"
+      CAPTURE_TIMEOUT_S: "5"
+      TERMINATE_GRACE_S: "3"
+      KILL_WAIT_S: "5"
+      DEFAULT_TASK_TIMEOUT_S: "15"
+    volumes:
+      - supervisor-data:/app/data
+    # The worker must be signalable from the API process.  Both run in this
+    # one container, sharing a PID namespace, and the API runs as a non-root
+    # user that owns the worker, so os.kill(SIGUSR1) is permitted.
+    stop_grace_period: 15s
+    init: true
+
+volumes:
+  supervisor-data:
